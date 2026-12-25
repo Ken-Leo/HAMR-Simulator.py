@@ -6,6 +6,8 @@
 **C Source:** MagneticDisk.c, CustomDetectors.c, EncodingFunctions.c, DecodingFunctions.c (~8,400 lines)
 **Python Implementation:** ~1,540 lines across 19 modules (+ 1,299 in hamr_channel.py)
 
+> **2026-12-25 addendum:** This report documents the May 2026 baseline. The original C archive was then audited again: its defaults were restored, only minimal memory-safety fixes were kept, and the Python RNG/adaptation/statistics paths were repaired. Current verified state: **246 tests pass** (including a reproducible C validation regression), **14/14 experiments pass**, coverage **98%**, and the C/Python validation sweep matches **4/5 points** (3 bit-exact; 20/22 dB differ by 1–2 NRZI bits). See §3.2, §7 and the authoritative [移植审核与修复验收报告](../docs/PORTING_AUDIT_2026-12-25.md). Earlier statements below that HAMR full physics is not integrated, or that the two implementations are broadly statistically equivalent, are superseded by those sections.
+
 ---
 
 ## 1. Introduction
@@ -85,10 +87,10 @@ UserBits -> Encoder -> Channel -> LPF -> Downsampler -> Equalizer -> Detector ->
 
 | Feature | C Source | Python Module | Status |
 |---------|----------|---------------|--------|
-| HAMR full physics | MagneticDisk.c | channel/hamr_channel.py | Standalone file, not used in main pipeline |
+| HAMR full physics | MagneticDisk.c | channel/hamr_channel.py | Used by `run_simulation`; advanced RNG/switch parity not yet verified |
 | Permutation tracking | EncodingFunctions.c | encoders/permutation.py | Implemented but not integrated into main pipeline |
-| Viterbi for temp modulation | MagneticDisk.c | N/A | Not ported |
-| Microtrack NLTS model | MagneticDisk.c | N/A | Not ported |
+| Viterbi for temp modulation | MagneticDisk.c | N/A | Not ported (C path compiled out by `&& 0`; depends on a missing data file) |
+| Microtrack NLTS model | MagneticDisk.c | channel/hamr_channel.py | Implemented and reachable; C/Python RNG lifecycle differs, parity not verified |
 
 ## 4. Experimental Results
 
@@ -484,33 +486,23 @@ sample1 = sample1 * 2.0 - dc_bias
 
 ## 7. Known Limitations
 
-### 7.1 HAMR Full Physics Channel
+### 7.1 HAMR Full Physics Channel (updated 2026-12-25)
 
-The full HAMR channel implementation (`channel/hamr_channel.py`, 1,299 lines) is a near-complete standalone translation of C's `Hamr()` function but is not integrated into the main simulation pipeline. The main pipeline uses a simplified Gaussian-pulse approximation. Missing components in the simplified model:
-- Microtrack array modeling (multi-track simulation)
-- Full thermal write process (GMR reader model)
-- NLTS (Normalized Linear Time Shift) effects
-- HMD (Head-Medium Distance) variation
-- Temperature modulation effects
+The full HAMR channel implementation (`channel/hamr_channel.py`) **is integrated** into `simulator.run_simulation`: `FullHamrChannel` is used for both adaptation and per-sector simulation when `channel_type="hamr"`. It includes microtrack accumulation, thermal write physics, NLTS, HMD and temperature-modulation paths. However, equivalence to C is not yet established for this path: `FullHamrChannel` passes `seed=-500` on every call and recreates its internal RNGs per sector, whereas C's `Microtrack` uses persistent `static` RNG state; `sigma_jitter` is not forwarded by `FullHamrChannel`; and the advanced switches have no C/Python parity tests. The generic `channel.channel("Hamr")` entry still uses the simplified Gaussian approximation, while `run_simulation` uses the full physics channel.
 
 ### 7.2 Permutation Integration
 
 The permutation module (`encoders/permutation.py`) implements tribit-minimization permutation logic (porting `Permute()` and `CountPossibleErrorEvents()` from C) but is not integrated into the main pipeline. It has 100% code coverage via unit tests.
 
-### 7.3 Unported Features
+### 7.3 Unported Features (updated 2026-12-25)
 
-The following C features were not ported:
-- **Viterbi for temp modulation** (`ClassicalViterbiForTempModWithPerm`): Not needed for basic simulation
-- **Microtrack NLTS model**: Complex multi-track physics, beyond current scope
+- **Viterbi for temp modulation** (`ClassicalViterbiForTempModWithPerm`): not ported. In the C main path the corresponding block is disabled by `&& 0`, and the helper depends on a missing `ValidSequencesOfLength9.dat`; the Python side does not implement this dead path.
+- **Microtrack/NLTS**: now implemented in `channel/hamr_channel.py`; this is no longer an unported feature, but its C/Python parity remains unverified.
+- **Constrained SOVA**: functions exist in `equalizer_detector/constrained_detectors.py`, but `run_simulation` always dispatches SOVA to `classical_sova`; dispatch parity with the C main path is not established.
 
-### 7.4 Statistical vs Bit-Exact Matching
+### 7.4 Statistical vs Bit-Exact Matching (updated 2026-12-25)
 
-The Python and C implementations produce statistically similar BER/SER results but are not bit-exact. This is due to:
-- Box-Muller caching at different abstraction levels
-- Different RNG consumption patterns in early pipeline stages
-- Minor numerical differences in FIR filter implementations (double vs np.float64)
-
-At BER levels below 0.01, both implementations agree within ~10-20%.
+After aligning RNG lifecycle, Box–Muller caching and float32 storage, adaptive equalization and error statistics, the validation sweep (Longitudinal / GPRTarget / Viterbi / unencoded, 512-bit sectors, SNR 18–26 dB) matches C bit-exactly at 18, 24 and 26 dB and within 1–2 NRZI bit errors at 20 and 22 dB (sector counts agree at all five points). This is evidence for that sweep only, not a general bit-exact guarantee. The earlier claim that results agree "within ~10–20% at BER below 0.01" was not supported by the old comparison script and is withdrawn; the authoritative current numbers are in `docs/PORTING_AUDIT_2026-12-25.md`.
 
 ## 8. Running the Simulator
 
@@ -576,4 +568,4 @@ Key improvements over the initial translation:
 - **14 experiments** (was 13) with comprehensive multi-SNR sweeps
 - **Python 3.9 compatibility** maintained
 
-The translation is production-ready for academic research, experimentation, and educational use. Remaining limitations in the HAMR physics model and permutation integration represent planned future extensions rather than translation defects.
+**2026-12-25 correction:** The claims above are limited to the module-level tests and May 2026 experiment suite. After the repair, the verified scope is: 246 tests, 14/14 experiments, C default run (exit 0, expected BER/SER), and a 4/5-point C/Python validation sweep (3 bit-exact, 2 within 1–2 NRZI bits). Coded/decoded-BER parity, constrained SOVA dispatch, and advanced HAMR RNG/switch parity remain unverified. The port should be treated as verified only within that scope, not as a production-equivalent replacement for every C mode.

@@ -13,7 +13,7 @@
 
 ![Status](https://img.shields.io/badge/status-active-success.svg)
 ![Python](https://img.shields.io/badge/python-3.9+-blue.svg)
-![Tests](https://img.shields.io/badge/tests-241%20passed-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-246%20passed-brightgreen.svg)
 ![Coverage](https://img.shields.io/badge/coverage-98%25-brightgreen.svg)
 ![Experiments](https://img.shields.io/badge/experiments-14%20passed-brightgreen.svg)
 
@@ -113,7 +113,7 @@ python experiments/run_experiments.py --experiment 11
 
 ## 🔧 运行测试 <a name = "tests"></a>
 
-项目包含 **241个测试用例**（9个测试文件，约3,600行），覆盖所有功能模块。
+项目包含 **246个测试用例**（10个测试文件），覆盖所有功能模块。
 
 ```bash
 cd python_receiver
@@ -205,7 +205,7 @@ python_receiver/
 │   ├── test_equalizer_detector.py  # 均衡器+检测器测试
 │   ├── test_constrained_detectors.py
 │   ├── test_integration.py         # 集成测试
-│   ├── test_coverage_branches.py   # 分支覆盖率测试（241用例）
+│   ├── test_coverage_branches.py   # 分支覆盖率测试
 │   ├── test_permutation_and_math_utils.py
 │   └── test_simulator_and_integration.py
 └── data/                           # 码表文件（.dat）
@@ -261,11 +261,11 @@ python_receiver/
 | -------- | ------------ | ----------------- |
 | 源文件   | 6个（.c/.h） | 26个模块          |
 | 代码行数 | ~8,400行     | ~11,300行         |
-| 测试     | 无           | 241个用例         |
+| 测试     | 无           | 246个用例         |
 | 实验验证 | 无           | 14个实验          |
-| 功能覆盖 | 参考实现     | 100%覆盖C活跃功能 |
+| 功能覆盖 | 参考实现     | 功能模块覆盖（非等价证明） |
 
-Python端实现了C代码中所有活跃功能模块（不包括死代码、复制品和已被取代的旧版本）。
+Python端实现了C代码中所有活跃功能模块（不包括死代码、复制品和已被取代的旧版本）。测试数量、覆盖率和端到端对拍结果不能替代数值等价性证明；修复后的 C/Python 对拍范围、匹配结果和仍未验证的边界见 [移植审核与修复验收报告](docs/PORTING_AUDIT_2026-12-25.md)。
 
 ## ✍️ 作者 <a name = "authors"></a>
 
