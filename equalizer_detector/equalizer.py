@@ -9,6 +9,7 @@ from typing import Tuple
 import numpy as np
 
 from channel.fir import non_causal_fir, causal_fir  # noqa: F401 — re-exported
+from channel.math_utils import C_PI
 
 LMS_STEP_SIZE: float = 0.005
 MIN_MSE: float = 0.005
@@ -37,17 +38,17 @@ def lpf(
         Filtered output.
     """
     num_taps = filter_order + 1
-    cutoff_rad = cutoff * np.pi
+    cutoff_rad = cutoff * C_PI
     mid = filter_order / 2.0
 
     h = np.zeros(num_taps)
     for i in range(filter_order, -1, -1):
         if i == mid:
-            h[i] = cutoff_rad / np.pi
+            h[i] = cutoff_rad / C_PI
         else:
-            h[i] = np.sin(cutoff_rad * (i - mid)) / (np.pi * (i - mid))
+            h[i] = np.sin(cutoff_rad * (i - mid)) / (C_PI * (i - mid))
         # Hamming window
-        h[i] *= 0.54 - 0.46 * np.cos(2.0 * np.pi * i / filter_order)
+        h[i] *= 0.54 - 0.46 * np.cos(2.0 * C_PI * i / filter_order)
 
     # Normalise DC gain to 1
     h = h / np.sum(h)

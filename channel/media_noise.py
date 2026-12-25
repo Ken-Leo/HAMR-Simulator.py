@@ -14,7 +14,7 @@ import math
 
 import numpy as np
 
-from channel.math_utils import PI, LCG, gaussian_random, erf
+from channel.math_utils import C_PI as PI, LCG, gaussian_random, erf
 
 
 def media_noise_filter(

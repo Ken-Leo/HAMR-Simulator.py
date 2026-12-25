@@ -353,7 +353,7 @@ class TestPulseValue:
     def test_longitudinal_at_center(self):
         """At t=0, longitudinal pulse should be sqrt(2/pi)."""
         val = _pulse_value(0.0, 0.0, 0.0, nd=2.5, channel_type="Longitudinal")
-        expected = np.sqrt(2.0 / np.pi)
+        expected = np.sqrt(2.0 / 3.1415926)  # C MagneticDisk.c #define PI
         assert abs(val - expected) < 1e-10
 
     def test_perpendicular_at_center(self):

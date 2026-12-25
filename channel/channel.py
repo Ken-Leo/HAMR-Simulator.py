@@ -12,7 +12,7 @@ from typing import Sequence
 import numpy as np
 
 from channel.fir import non_causal_fir
-from channel.math_utils import PI
+from channel.math_utils import C_PI as PI
 from channel.media_noise import media_noise_filter
 
 

@@ -11,7 +11,7 @@ import math
 import numpy as np
 
 from channel.fir import non_causal_fir
-from channel.math_utils import PI
+from channel.math_utils import C_PI as PI
 
 
 def lpf(channel_output: np.ndarray, filter_order: int,
