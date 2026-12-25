@@ -26,7 +26,7 @@ import numpy as np
 
 from channel.channel import channel, FullHamrChannel
 from channel.lpf import lpf
-from channel.math_utils import LCG, CachedGaussian, gaussian_random, uniform_random
+from channel.math_utils import CachedGaussian, uniform_random, uniform_random_c
 from decoders.mtr_6_7 import dec_6by7mtr_code
 from decoders.rll_4_5 import dec_4by5rll_code
 from decoders.tmtr_8_9 import dec_8by9tmtr_code
@@ -42,6 +42,7 @@ from equalizer_detector.equalizer import (
     adapt_equalizer,
     apply_equalizer,
     find_gpr_target,
+    MIN_MSE,
 )
 
 # ---------------------------------------------------------------------------
@@ -85,6 +86,8 @@ class SimulatorConfig:
 
     # PR Target
     pri_imp_res: list[float] = field(default_factory=lambda: [1, 1, -1, -1])
+    # C's GPRTargetLength is independent of PRImpResLength (default 5 vs 4).
+    gpr_target_length: int = 5
 
     # Detector
     detector_type: str = "Viterbi"  # "Viterbi", "SOVA"
@@ -325,13 +328,142 @@ def run_simulation(config: SimulatorConfig) -> dict[str, Any]:
               f"OSBL={over_sampled_bit_length:.2f} nm")
 
     results: list[dict[str, Any]] = []
-
     start_time = time.time()
 
+    # C creates its random streams once, before the equalizer adaptive pass.
+    # The Gaussian cache persists from adaptation through every SNR point.
+    lcg_bits = uniform_random(-500)
+    lcg_noise = uniform_random(-600)
+    cached_gauss = CachedGaussian(lcg_noise, single_precision=True)
+
+    adapt_snr_db = 50.0
+    adapt_noise_sigma = (
+        math.sqrt(config.osr)
+        * math.pow(10, -adapt_snr_db / 20.0)
+        * 2.0
+        * math.sqrt(nd / 2.0)
+    )
+
+    def generate_sector(
+        adapt_mode: bool,
+        channel_sector_index: int,
+        noise_sigma: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Generate one sector through channel, AWGN, LPF and downsampling.
+
+        This mirrors the per-iteration body of the C main loop.  Adaptation
+        uses low-noise channel parameters and cached Gaussian deviates; the
+        main loop uses the configured noise parameters.  Both share the same
+        persistent random streams.
+        """
+        # C draws exactly SectorLength bits in the uncoded path.  Encoded
+        # modes in this project accept a few extra look-ahead bits.
+        bit_count = sector_length if not config.use_encoding else sector_length + 4
+        bits = np.array(
+            [1 if uniform_random_c(lcg_bits) > 0.5 else 0 for _ in range(bit_count)],
+            dtype=np.int64,
+        )
+
+        if enc_fn is not None:
+            bits[0] = 0
+            encoded = enc_fn(bits, sector_length)
+        else:
+            encoded = bits[:sector_length].copy()
+
+        padded = np.zeros(padded_sector_length, dtype=np.int64)
+        padded[config.pre_padding_length: config.pre_padding_length + len(encoded)] = encoded
+        oss_len = len(padded) * config.osr
+
+        if full_hamr is not None:
+            ch_output = full_hamr(
+                padded, channel_sector_index,
+                disable_media_noise=adapt_mode,
+            )
+        else:
+            if adapt_mode:
+                ch_output = channel(
+                    padded, config.channel_type, nd, config.num_channel_taps,
+                    config.osr, 0.0, 0.0, hamr_params, channel_sector_index,
+                    nlts_k, nlts_rho, over_sampled_bit_length,
+                )
+            else:
+                ch_output = channel(
+                    padded, config.channel_type, nd, config.num_channel_taps,
+                    config.osr, config.sigma_jitter, config.sigma_pulse_broad,
+                    hamr_params, channel_sector_index, nlts_k, nlts_rho,
+                    over_sampled_bit_length,
+                )
+
+        inner_start = config.pre_padding_length * config.osr
+        inner_count = oss_len - (
+            config.pre_padding_length + config.post_padding_length
+        ) * config.osr
+        noise_vec = np.array(
+            [cached_gauss() for _ in range(inner_count)], dtype=np.float64
+        )
+        ch_output[inner_start: inner_start + inner_count] += noise_vec * noise_sigma
+
+        # C LPF sees only the first OSSectorLength samples of channel output.
+        lpf_output = lpf(
+            ch_output[:oss_len], config.num_lpf_taps - 1, 1.0 / config.osr
+        )
+        ds_output = lpf_output[:: config.osr][:padded_sector_length]
+        return padded, encoded, ds_output
+
+    # ------------------------------------------------------------------
+    # Equalizer adaptation happens once, before the SNR sweep (C: j == -1).
+    # ------------------------------------------------------------------
+    gpr_target: np.ndarray | None = None
+
+    if config.equalizer_type == "GPRTarget" and config.num_eq_sectors > 0:
+        concat_input: list[np.ndarray] = []
+        concat_output: list[np.ndarray] = []
+        for adapt_sector in range(config.num_eq_sectors):
+            padded, _encoded, ds_output = generate_sector(
+                True, adapt_sector - config.num_eq_sectors, adapt_noise_sigma
+            )
+            inner = slice(
+                config.pre_padding_length,
+                config.pre_padding_length + sector_length,
+            )
+            concat_input.append(_bipolar(padded[inner]))
+            concat_output.append(ds_output[inner])
+        if concat_input:
+            gpr_target, eq_coeff = find_gpr_target(
+                np.concatenate(concat_output),
+                np.concatenate(concat_input),
+                config.num_eq_taps,
+                gpr_target_length=config.gpr_target_length,
+            )
+
+    elif config.equalizer_type == "FixedPRTarget" and config.num_eq_sectors > 0:
+        eq_coeff = np.zeros(config.num_eq_taps, dtype=np.float64)
+        start_flag = 1
+        mse = 0.0
+        lmse = 0.0
+        for adapt_sector in range(config.num_eq_sectors):
+            padded, _encoded, ds_output = generate_sector(
+                True, adapt_sector - config.num_eq_sectors, adapt_noise_sigma
+            )
+            mse, lmse = adapt_equalizer(
+                pri_imp_res,
+                eq_coeff,
+                config.num_eq_taps,
+                _bipolar(padded),
+                ds_output,
+                padded_sector_length,
+                start_flag=start_flag,
+            )
+            start_flag = 0
+            # C stops adaptation once the post-update MSE is <= MIN_MSE.
+            if mse <= MIN_MSE:
+                break
+        print(f"  FixedPRTarget LMS adapted: MSE={mse:.4f}, LMS={lmse:.4f}")
+
+    # ------------------------------------------------------------------
+    # SNR sweep.  Random state and adapted equalizer persist across SNRs.
+    # ------------------------------------------------------------------
     for snr_idx, snr_db in enumerate(config.snr_db):
-        # Convert SNR (dB) to noise sigma
-        # noise_sigma = sqrt(10^(-SNR/10) * signal_power)
-        # Match C: NoiseSigma = sqrt(OSR) * 10^(-SNR/20) * 2 * sqrt(ND/2)
         noise_sigma = (
             math.sqrt(config.osr)
             * math.pow(10, -snr_db / 20.0)
@@ -341,243 +473,22 @@ def run_simulation(config: SimulatorConfig) -> dict[str, Any]:
 
         num_sectors = 0
         total_bit_errors = 0
+        total_nrzi_bit_errors = 0
         num_error_sectors = 0
         error_sectors: list[dict[str, Any]] = []
 
-        # RNG seeds (matching C: idum1=-500, idum2=-600)
-        lcg_bits = uniform_random(-500)
-        lcg_noise = uniform_random(-600)
-        cached_gauss = CachedGaussian(lcg_noise)  # matches C static cache
-
-        # Equalizer adaptation mode (use high SNR first)
-        eq_adapted = False
-        gpr_target: np.ndarray | None = None
-
-        # Phase 1: Equalizer adaptation (if GPR target)
-        if config.equalizer_type == "GPRTarget":
-            concat_input: list[np.ndarray] = []
-            concat_output: list[np.ndarray] = []
-
-            adapt_snr = 50.0  # High SNR for clean adaptation
-            adapt_noise_sigma = (
-                math.sqrt(config.osr)
-                * math.pow(10, -adapt_snr / 20.0)
-                * 2.0
-                * math.sqrt(nd / 2.0)
+        # Exactly mirrors C: while (NumSectors < Max &&
+        # (NumSectors <= Min || NumNRZIVitErr <= MaxNumBitErr)).
+        while (
+            num_sectors < config.max_num_sectors
+            and (
+                num_sectors <= config.min_num_sectors
+                or total_nrzi_bit_errors <= config.max_num_bit_err
             )
-
-            for adapt_sector in range(config.num_eq_sectors):
-                # Generate bits (enough to cover encoder's adjusted sector_length)
-                user_bits = np.array(
-                    [int(lcg_bits.random() > 0.5) for _ in range(sector_length + 4)],
-                    dtype=np.int64,
-                )
-
-                # Encode
-                if enc_fn is not None:
-                    user_bits[0] = 0  # Force first bit to 0
-                    encoded = enc_fn(user_bits, sector_length)
-                else:
-                    encoded = user_bits[:sector_length].copy()
-
-                # Pad
-                padded = np.zeros(padded_sector_length, dtype=np.int64)
-                padded[
-                    config.pre_padding_length: config.pre_padding_length + len(encoded)
-                ] = encoded
-
-                # Channel: pass unipolar bits; channel() does its own bipolar+oversampling
-                # Matches C: NonCausalFIR(OSBipolarBits, OSSectorLength, ...)
-                oss_len = len(padded) * config.osr
-                if full_hamr is not None:
-                    # Use full physics-based HAMR channel
-                    ch_output = full_hamr(padded, adapt_sector,
-                                          disable_media_noise=True)
-                else:
-                    # C main(): during adaptation (j<0), LongPerp passes
-                    # sigma_jitter=0, sigma_pulse_broad=0 to disable media noise
-                    ch_output = channel(
-                        padded,
-                        config.channel_type,
-                        nd,
-                        config.num_channel_taps,
-                        config.osr,
-                        0.0,  # sigma_jitter = 0 (adaptive mode)
-                        0.0,  # sigma_pulse_broad = 0 (adaptive mode)
-                        hamr_params,
-                        adapt_sector,
-                        nlts_k,
-                        nlts_rho,
-                        over_sampled_bit_length,
-                    )
-
-                # Add noise: C code adds noise only to inner region
-                # from PrePaddingLength*OSR to OSSectorLength - PostPaddingLength*OSR
-                # of the first OSSectorLength elements (not the FIR tail).
-                inner_start = config.pre_padding_length * config.osr
-                inner_count = oss_len - (config.pre_padding_length +
-                                         config.post_padding_length) * config.osr
-                # Generate noise one at a time for the inner region (matches C count)
-                noise_vec = np.array(
-                    [cached_gauss() for _ in range(inner_count)],
-                    dtype=np.float64,
-                )
-                ch_output[inner_start: inner_start + inner_count] += noise_vec * adapt_noise_sigma
-
-                # LPF: C code calls LPF(ChannelOutput, OSSectorLength, ...)
-                # meaning LPF only sees first OSSectorLength elements of channel output
-                ch_for_lpf = ch_output[:oss_len]
-                lpf_output = lpf(ch_for_lpf, config.num_lpf_taps - 1, 1.0 / config.osr)
-
-                # Downsample: C code does DSOutput[i] = LPFOutput[i * OSR]
-                ds_output = lpf_output[:: config.osr][:padded_sector_length]
-
-                # Store for GPR target computation (bipolar, matching C code)
-                concat_input.append(
-                    _bipolar(padded[config.pre_padding_length: config.pre_padding_length + len(encoded)])
-                )
-                concat_output.append(ds_output[config.pre_padding_length: config.pre_padding_length + len(encoded)])
-
-            # Compute GPR target (fallback - LMS uses desired_signal instead)
-            if concat_input:
-                full_input = np.concatenate(concat_input)
-                full_output = np.concatenate(concat_output)
-                gpr_target, eq_coeff = find_gpr_target(
-                    full_output, full_input, config.num_eq_taps,
-                    gpr_target_length=len(config.pri_imp_res),
-                )
-                eq_adapted = True
-
-        # Phase 1b: LMS equalizer adaptation for FixedPRTarget
-        # (C code uses AdaptEqualizer for both FixedPRTarget and GPRTarget)
-        if config.equalizer_type == "FixedPRTarget" and config.num_eq_sectors > 0:
-            adapt_snr = 50.0  # High SNR for clean adaptation
-            adapt_noise_sigma = (
-                math.sqrt(config.osr)
-                * math.pow(10, -adapt_snr / 20.0)
-                * 2.0
-                * math.sqrt(nd / 2.0)
-            )
-
-            pri_imp_res = np.array(config.pri_imp_res, dtype=np.float64)
-            eq_coeff = np.zeros(config.num_eq_taps, dtype=np.float64)
-            start_flag = 1
-
-            for adapt_sector in range(config.num_eq_sectors):
-                user_bits = np.array(
-                    [int(lcg_bits.random() > 0.5) for _ in range(sector_length + 4)],
-                    dtype=np.int64,
-                )
-                if enc_fn is not None:
-                    user_bits[0] = 0
-                    encoded = enc_fn(user_bits, sector_length)
-                else:
-                    encoded = user_bits[:sector_length].copy()
-
-                padded = np.zeros(padded_sector_length, dtype=np.int64)
-                padded[config.pre_padding_length: config.pre_padding_length + len(encoded)] = encoded
-                oss_len = len(padded) * config.osr
-
-                if full_hamr is not None:
-                    ch_output = full_hamr(padded, adapt_sector,
-                                          disable_media_noise=True)
-                else:
-                    ch_output = channel(
-                        padded, config.channel_type, nd, config.num_channel_taps,
-                        config.osr, 0.0, 0.0,
-                    )
-                inner_start = config.pre_padding_length * config.osr
-                inner_count = oss_len - (config.pre_padding_length +
-                                         config.post_padding_length) * config.osr
-                noise_vec = np.array(
-                    [cached_gauss() for _ in range(inner_count)],
-                    dtype=np.float64,
-                )
-                ch_output[inner_start: inner_start + inner_count] += noise_vec * adapt_noise_sigma
-
-                lpf_output = lpf(ch_output[:oss_len], config.num_lpf_taps - 1, 1.0 / config.osr)
-                ds_output = lpf_output[:: config.osr][:padded_sector_length]
-
-                # Clean bipolar bits for desired signal
-                clean_bipolar = _bipolar(padded)[config.pre_padding_length: config.pre_padding_length + len(encoded)]
-                ds_inner = ds_output[config.pre_padding_length: config.pre_padding_length + len(encoded)]
-
-                mse, lmse = adapt_equalizer(
-                    pri_imp_res, eq_coeff, config.num_eq_taps,
-                    clean_bipolar, ds_inner, len(clean_bipolar),
-                    start_flag=start_flag,
-                )
-                start_flag = 0
-
-            eq_adapted = True
-            print(f"  FixedPRTarget LMS adapted: MSE={mse:.4f}, LMS={lmse:.4f}")
-
-        # Phase 2: Main simulation loop
-        for _ in range(config.max_num_sectors):
+        ):
             num_sectors += 1
+            padded, encoded, ds_output = generate_sector(False, num_sectors, noise_sigma)
 
-            # Generate random user bits.
-            # The encoder truncates user_bits to its adjusted sector_length
-            # (e.g. 4Z+1 for RLL).  Generate enough bits to cover the
-            # adjusted length (up to sector_length + 3 for the worst case).
-            user_bits = np.array(
-                [int(lcg_bits.random() > 0.5) for _ in range(sector_length + 4)],
-                dtype=np.int64,
-            )
-
-            # Encode
-            if enc_fn is not None:
-                user_bits[0] = 0
-                encoded = enc_fn(user_bits, sector_length)
-            else:
-                encoded = user_bits[:sector_length].copy()
-
-            # Pad with zeros
-            padded = np.zeros(padded_sector_length, dtype=np.int64)
-            padded[
-                config.pre_padding_length: config.pre_padding_length + len(encoded)
-            ] = encoded
-
-            # Channel: pass unipolar bits; channel() does its own bipolar+oversampling
-            oss_len = len(padded) * config.osr
-            if full_hamr is not None:
-                # Use full physics-based HAMR channel
-                ch_output = full_hamr(padded, num_sectors,
-                                      disable_media_noise=False)
-            else:
-                ch_output = channel(
-                    padded,
-                    config.channel_type,
-                    nd,
-                    config.num_channel_taps,
-                    config.osr,
-                    config.sigma_jitter,
-                    config.sigma_pulse_broad,
-                    hamr_params,
-                    num_sectors,
-                    nlts_k,
-                    nlts_rho,
-                    over_sampled_bit_length,
-                )
-
-            # Add AWGN noise: C code adds noise only to inner region
-            inner_start = config.pre_padding_length * config.osr
-            inner_count = oss_len - (config.pre_padding_length +
-                                     config.post_padding_length) * config.osr
-            noise_vec = np.array(
-                [gaussian_random(lcg_noise) for _ in range(inner_count)],
-                dtype=np.float64,
-            )
-            ch_output[inner_start: inner_start + inner_count] += noise_vec * noise_sigma
-
-            # LPF: C code calls LPF(ChannelOutput, OSSectorLength, ...)
-            ch_for_lpf = ch_output[:oss_len]
-            lpf_output = lpf(ch_for_lpf, config.num_lpf_taps - 1, 1.0 / config.osr)
-
-            # Downsample: C code does DSOutput[i] = LPFOutput[i * OSR]
-            ds_output = lpf_output[:: config.osr][:padded_sector_length]
-
-            # Equalization
             if config.equalizer_type == "FixedPRTarget":
                 equalized = apply_equalizer(ds_output, eq_coeff, config.num_eq_taps)
             elif config.equalizer_type == "GPRTarget":
@@ -587,86 +498,82 @@ def run_simulation(config: SimulatorConfig) -> dict[str, Any]:
             else:
                 equalized = ds_output.copy()
 
-            # Detection
             det_sector_length = len(equalized)
+            detection_target = (
+                gpr_target
+                if config.equalizer_type == "GPRTarget" and gpr_target is not None
+                else pri_imp_res
+            )
             if config.detector_type == "Viterbi":
-                # Use constrained Viterbi if MTR/TMTR encoding is active
-                if config.use_encoding:
-                    if config.encoder_type == "mtr_6_7":
-                        detected_hard, detected_soft = viterbi_6by7mtr_code(
-                            config.viterbi_delay, equalized, config.pre_padding_length,
-                            det_sector_length,
-                            gpr_target if config.equalizer_type == "GPRTarget" else pri_imp_res,
-                        )
-                    elif config.encoder_type == "tmtr_8_9":
-                        detected_hard, detected_soft = viterbi_8by9tmtr_code(
-                            config.viterbi_delay, equalized, config.pre_padding_length,
-                            det_sector_length,
-                            gpr_target if config.equalizer_type == "GPRTarget" else pri_imp_res,
-                        )
-                    else:
-                        detected_hard, detected_soft = classical_viterbi(
-                            config.viterbi_delay, equalized, det_sector_length,
-                            gpr_target if config.equalizer_type == "GPRTarget" else pri_imp_res,
-                        )
+                if config.use_encoding and config.encoder_type == "mtr_6_7":
+                    detected_hard, detected_soft = viterbi_6by7mtr_code(
+                        config.viterbi_delay, equalized, config.pre_padding_length,
+                        det_sector_length, detection_target,
+                    )
+                elif config.use_encoding and config.encoder_type == "tmtr_8_9":
+                    detected_hard, detected_soft = viterbi_8by9tmtr_code(
+                        config.viterbi_delay, equalized, config.pre_padding_length,
+                        det_sector_length, detection_target,
+                    )
                 else:
                     detected_hard, detected_soft = classical_viterbi(
                         config.viterbi_delay, equalized, det_sector_length,
-                        gpr_target if config.equalizer_type == "GPRTarget" else pri_imp_res,
+                        detection_target,
                     )
             elif config.detector_type == "SOVA":
-                # Currently, constrained SOVA is not implemented, fallback to classical
+                # The project's constrained SOVA is not wired into the
+                # orchestrator; classical SOVA is the existing behaviour.
                 detected_hard, detected_soft, _ = classical_sova(
                     config.viterbi_delay, equalized, det_sector_length,
-                    gpr_target if config.equalizer_type == "GPRTarget" else pri_imp_res,
-                    noise_sigma,
+                    detection_target, noise_sigma,
                 )
             else:
                 raise ValueError(f"Unknown detector type: {config.detector_type}")
 
-            # Decode: the Viterbi/SOVA output has det_sector_length elements
-            # (matching the equalized signal length).  Pass the full output
-            # to the decoder with pre_padding=0.
-            # Decode
+            # Keep the decoder call for pipeline completeness.  Error
+            # accounting below is against the transmitted coded bits (C's
+            # Viterbi statistics path), not against the discarded decode.
             if dec_fn is not None:
-                decoded, invalid_cw = dec_fn(
-                    detected_hard, 0, det_sector_length
-                )
-            else:
-                decoded = detected_hard.copy()
+                dec_fn(detected_hard, 0, det_sector_length)
 
-            # Count errors
-            # The detector output corresponds to the full padded signal.
-            # Only compare the inner region (excluding padding), matching
-            # the C code which compares ViterbiHardOutput[i] with PaddedBits[i]
-            # for i in [PrePaddingLength, PrePaddingLength + SectorLength).
             det_inner = detected_hard[
-                config.pre_padding_length: config.pre_padding_length + len(encoded)
+                config.pre_padding_length:
+                config.pre_padding_length + sector_length
             ]
-            compare_len = min(len(det_inner), len(encoded))
-            bit_errors = int(np.sum(det_inner[:compare_len] != encoded[:compare_len]))
-            total_bit_errors += bit_errors
+            compare_len = min(len(det_inner), len(encoded), sector_length)
+            det_cmp = det_inner[:compare_len].astype(np.int64)
+            enc_cmp = encoded[:compare_len].astype(np.int64)
 
-            if bit_errors > 0:
+            bit_errors = int(np.sum(det_cmp != enc_cmp))
+            if compare_len > 1:
+                nrzi_errors = int(np.sum(
+                    np.abs(np.diff(det_cmp)) != np.abs(np.diff(enc_cmp))
+                ))
+            else:
+                nrzi_errors = 0
+
+            total_bit_errors += bit_errors
+            total_nrzi_bit_errors += nrzi_errors
+
+            # C counts a sector as erroneous when its NRZI transition errors
+            # are non-zero (NumVitSecErr).
+            if nrzi_errors > 0:
                 num_error_sectors += 1
                 error_sectors.append({
                     "sector": num_sectors,
                     "bit_errors": bit_errors,
+                    "nrzi_bit_errors": nrzi_errors,
                     "snr_db": snr_db,
                 })
 
-            # Early termination
-            if num_sectors >= config.max_num_sectors:
-                break
-            if (total_bit_errors >= config.max_num_bit_err
-                    and num_sectors >= config.min_num_sectors):
-                break
-
-        # Compute BER and SER
         ber = (
-            total_bit_errors
-            / (num_sectors * user_sector_length)
+            total_bit_errors / (num_sectors * sector_length)
             if num_sectors > 0
+            else 0.0
+        )
+        ber_nrzi = (
+            total_nrzi_bit_errors / (num_sectors * (sector_length - 1))
+            if num_sectors > 0 and sector_length > 1
             else 0.0
         )
         ser = num_error_sectors / num_sectors if num_sectors > 0 else 0.0
@@ -677,21 +584,20 @@ def run_simulation(config: SimulatorConfig) -> dict[str, Any]:
             "ser": ser,
             "num_sectors": num_sectors,
             "num_bit_errors": total_bit_errors,
+            "num_nrzi_bit_errors": total_nrzi_bit_errors,
             "num_error_sectors": num_error_sectors,
+            "ber_nrzi": ber_nrzi,
         }
         results.append(result)
 
         print(
-            f"SNR={snr_db:.1f}dB: BER={ber:.2e} SER={ser:.4f} "
-            f"Sectors={num_sectors} BitErrs={total_bit_errors}"
+            f"SNR={snr_db:.1f}dB: BER={ber:.6e} BER_NRZI={ber_nrzi:.6e} "
+            f"SER={ser:.6f} Sectors={num_sectors} "
+            f"BitErrs={total_bit_errors} NRZIErrs={total_nrzi_bit_errors}"
         )
 
     elapsed = time.time() - start_time
-
-    # Save results
     _save_results(results, config, elapsed)
-
-    # Generate BER vs SNR figure
     _plot_ber_snr(results, config)
 
     return {
@@ -717,7 +623,8 @@ def _save_results(results: list[dict], config: SimulatorConfig,
     csv_path = results_path / "simulation_summary.csv"
     fieldnames = [
         "snr_db", "ber", "ser", "num_sectors",
-        "num_bit_errors", "num_error_sectors",
+        "num_bit_errors", "num_nrzi_bit_errors",
+        "num_error_sectors", "ber_nrzi",
     ]
 
     with open(csv_path, "w", newline="") as f:

@@ -28,6 +28,7 @@ class TestSimulatorConfig:
         assert config.channel_type == "Hamr"
         assert config.detector_type == "Viterbi"
         assert config.equalizer_type == "GPRTarget"
+        assert config.gpr_target_length == 5
         assert config.use_encoding is False
         assert config.snr_db == [21.0]
         assert config.sector_length == 4096
@@ -353,3 +354,31 @@ class TestRunSimulation:
         results = run_simulation(config)
         assert len(results["snr_values"]) == 2
         assert results["snr_values"] == [25.0, 30.0]
+
+    def test_run_simulation_reports_nrzi_measurements(self):
+        """Results expose the C-style NRZI error count, BER, and sector count."""
+        from simulator import run_simulation
+
+        config = SimulatorConfig(
+            channel_type="Longitudinal",
+            detector_type="Viterbi",
+            equalizer_type="GPRTarget",
+            use_encoding=False,
+            snr_db=[30.0],
+            max_num_sectors=2,
+            min_num_sectors=1,
+            max_num_bit_err=100,
+            sector_length=256,
+            num_eq_sectors=2,
+            num_eq_taps=21,
+            gpr_target_length=5,
+            viterbi_delay=20,
+            pri_imp_res=[1, 1, -1, -1],
+        )
+
+        results = run_simulation(config)
+        row = results["results"][0]
+        assert row["num_nrzi_bit_errors"] >= 0
+        assert row["num_error_sectors"] <= row["num_sectors"]
+        assert row["ber_nrzi"] >= 0.0
+        assert "ber_nrzi" in results["results"][0]
