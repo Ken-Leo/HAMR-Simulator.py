@@ -22,6 +22,10 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 PI: float = math.pi
+# The C simulator defines ``#define PI 3.1415926``.  Keep the public PI
+# constant unchanged for callers/tests, but mirror the C literal in code
+# paths that must reproduce the reference numerically.
+C_PI: float = 3.1415926
 
 # LCG parameters (Numerical Recipes - glibc)
 _IA: int = 16807
@@ -94,6 +98,11 @@ def uniform_random(idum: int = -1) -> LCG:
     return LCG(idum)
 
 
+def uniform_random_c(lcg: LCG) -> float:
+    """Return the next uniform deviate rounded like C's ``float`` return."""
+    return float(np.float32(lcg.random()))
+
+
 # ---------------------------------------------------------------------------
 # Gaussian (Box-Muller)
 # ---------------------------------------------------------------------------
@@ -136,20 +145,41 @@ class CachedGaussian:
     to ``gaussian_random``.
     """
 
-    def __init__(self, lcg: LCG) -> None:
-        """Wrap an LCG instance."""
+    def __init__(self, lcg: LCG, single_precision: bool = False) -> None:
+        """Wrap an LCG instance.
+
+        ``single_precision=True`` mirrors the C ``float`` storage and
+        arithmetic used by ``GaussianRandomNumberGenerator``.  It is the
+        mode used by the main simulator; the default remains double
+        precision for backwards compatibility with library callers.
+        """
         self._lcg = lcg
         self._is = 0
         self._gs = 0.0
+        self._single_precision = single_precision
 
     def __call__(self) -> float:
         """Return the next Gaussian sample."""
         if self._is == 0:
+            if self._single_precision:
+                f32 = np.float32
+                while True:
+                    u1 = f32(self._lcg.random())
+                    u2 = f32(self._lcg.random())
+                    v1 = f32(2.0 * float(u1) - 1.0)
+                    v2 = f32(2.0 * float(u2) - 1.0)
+                    s = f32(f32(v1 * v1) + f32(v2 * v2))
+                    if s < f32(1.0) and s != f32(0.0):
+                        break
+                fac = f32(math.sqrt(-2.0 * math.log(float(s)) / float(s)))
+                self._gs = float(f32(v1 * fac))
+                self._is = 1
+                return float(f32(v2 * fac))
             while True:
                 v1 = 2.0 * self._lcg.random() - 1.0
                 v2 = 2.0 * self._lcg.random() - 1.0
                 s = v1 * v1 + v2 * v2
-                if s < 1.0:
+                if s < 1.0 and s != 0.0:
                     break
             fac = math.sqrt(-2.0 * math.log(s) / s)
             self._gs = v1 * fac

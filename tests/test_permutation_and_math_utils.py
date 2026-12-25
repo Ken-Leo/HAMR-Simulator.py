@@ -3,10 +3,10 @@ import math
 import numpy as np
 import pytest
 from channel.math_utils import (
-    LCG, gaussian_random, gaussian_raw, autocorr, cross_corr,
+    LCG, CachedGaussian, gaussian_random, gaussian_raw, autocorr, cross_corr,
     make_symmetric, solve_linear_system, mat_inverse, matrix_inv,
     mat_mult, matrix_mult, transpose, gammp, erf, uniform_random,
-    PI,
+    uniform_random_c, PI,
 )
 from encoders.permutation import count_possible_error_events, permute
 
@@ -229,6 +229,39 @@ class TestUniformRandom:
         lcg1 = uniform_random(-42)
         lcg2 = uniform_random(-43)
         assert lcg1.random() != lcg2.random()
+
+
+class TestCArtifactsParity:
+    """Regression checks for C-style float RNG behavior used by the simulator."""
+
+    def test_uniform_random_c_is_float32_rounded(self):
+        lcg = LCG(-600)
+        value = uniform_random_c(lcg)
+        assert value == float(np.float32(value))
+
+    def test_cached_gaussian_single_precision_caches_second_draw(self):
+        lcg = LCG(-600)
+        gen = CachedGaussian(lcg, single_precision=True)
+        first = gen()
+        state_after_first = (lcg._idum, lcg._iy, lcg._iv.copy())
+        second = gen()
+        assert first == float(np.float32(first))
+        assert second == float(np.float32(second))
+        assert np.isfinite(first)
+        assert np.isfinite(second)
+        # The second value is the cached Box-Muller partner: no new uniforms.
+        assert lcg._idum == state_after_first[0]
+        assert lcg._iy == state_after_first[1]
+        np.testing.assert_array_equal(lcg._iv, state_after_first[2])
+        # The third draw must consume a fresh Box-Muller pair.
+        gen()
+        assert lcg._idum != state_after_first[0]
+
+    def test_single_precision_mode_differs_from_double_mode(self):
+        a = CachedGaussian(LCG(-600), single_precision=True)()
+        b = CachedGaussian(LCG(-600), single_precision=False)()
+        assert a != b
+        assert abs(a - b) < 1e-5
 
 
 class TestCrossCorr:
